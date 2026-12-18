@@ -12,6 +12,7 @@ export interface UpdateStatus {
   download_percent: number;
   subtitle: string;
   dismissed: boolean;
+  can_restart?: boolean;
   storage_type?: 'ssd' | 'hdd' | string;
   error?: string;
 }
@@ -49,6 +50,12 @@ export async function getUpdateStatus(forceCheck = false): Promise<UpdateStatus 
 
 export async function startUpdate(): Promise<UpdateStatus> {
   return apiRequest<UpdateStatus>('/api/update/start', {
+    method: 'POST',
+  });
+}
+
+export async function applyUpdate(): Promise<{ restarting: boolean }> {
+  return apiRequest<{ restarting: boolean }>('/api/update/apply', {
     method: 'POST',
   });
 }

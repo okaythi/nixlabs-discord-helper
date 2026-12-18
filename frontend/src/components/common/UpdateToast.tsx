@@ -1,6 +1,7 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useI18n } from '../../context/I18nContext';
 import {
+  applyUpdate,
   computeUpdateSubtitle,
   dismissUpdate,
   getUpdateStatus,
@@ -10,13 +11,19 @@ import {
   subscribeUpdateEvents,
   type UpdateStatus,
 } from '../../api/updateApi';
+import { getQuestProgress } from '../../api/questsApi';
 import { Button } from './Button';
 import { IconCheckCircle, IconDownload } from '../icons';
+
+const FOCUS_RECHECK_COOLDOWN_MS = 30_000;
 
 export const UpdateToast: React.FC = () => {
   const { t } = useI18n();
   const [status, setStatus] = useState<UpdateStatus | null>(null);
   const [isStarting, setIsStarting] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
+  const lastFocusCheckRef = useRef(0);
+  const applyTriggeredRef = useRef(false);
 
   useEffect(() => {
     if (!isDesktopBackend()) return;
@@ -34,9 +41,26 @@ export const UpdateToast: React.FC = () => {
       if (active) setStatus(next);
     });
 
+    const checkOnFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastFocusCheckRef.current < FOCUS_RECHECK_COOLDOWN_MS) return;
+      lastFocusCheckRef.current = now;
+      getUpdateStatus(true)
+        .then((res) => {
+          if (active && res) setStatus(res);
+        })
+        .catch(() => {});
+    };
+
+    window.addEventListener('focus', checkOnFocus);
+    document.addEventListener('visibilitychange', checkOnFocus);
+
     return () => {
       active = false;
       unsubscribe();
+      window.removeEventListener('focus', checkOnFocus);
+      document.removeEventListener('visibilitychange', checkOnFocus);
     };
   }, []);
 
@@ -60,6 +84,7 @@ export const UpdateToast: React.FC = () => {
 
   const handleUpdate = useCallback(async () => {
     setIsStarting(true);
+    applyTriggeredRef.current = false;
     try {
       const next = await startUpdate();
       setStatus(next);
@@ -74,14 +99,81 @@ export const UpdateToast: React.FC = () => {
     }
   }, []);
 
+  const triggerHotReload = useCallback(async () => {
+    if (applyTriggeredRef.current) return;
+    applyTriggeredRef.current = true;
+    setIsApplying(true);
+    try {
+      const res = await applyUpdate();
+      if (!res?.restarting) {
+        setIsApplying(false);
+        setStatus((prev) => (prev ? { ...prev, dismissed: true } : null));
+        try {
+          await dismissUpdate();
+        } catch {}
+        return;
+      }
+
+      // Wait briefly for the backend to exec into the updated binary on the same port, then reload UI.
+      const deadline = Date.now() + 10_000;
+      const waitForNewBackend = async () => {
+        await new Promise((r) => window.setTimeout(r, 350));
+        while (Date.now() < deadline) {
+          try {
+            const next = await getUpdateStatus();
+            if (next && next.phase !== 'completed') {
+              window.location.reload();
+              return;
+            }
+          } catch {
+            // Backend is briefly restarting on the same port.
+          }
+          await new Promise((r) => window.setTimeout(r, 250));
+        }
+        window.location.reload();
+      };
+      void waitForNewBackend();
+    } catch {
+      applyTriggeredRef.current = false;
+      setIsApplying(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (status?.phase !== 'completed' || !status.can_restart || applyTriggeredRef.current) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled || applyTriggeredRef.current) return;
+      try {
+        const progress = await getQuestProgress();
+        if (progress?.running) return;
+      } catch {
+        // Not logged in or no active quest; safe to reload.
+      }
+      if (!cancelled) {
+        void triggerHotReload();
+      }
+    }, 600);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [status?.phase, status?.can_restart, triggerHotReload]);
+
   const handleDismiss = useCallback(async () => {
+    if (status?.phase === 'completed' && status.can_restart) {
+      void triggerHotReload();
+      return;
+    }
     setStatus((prev) => (prev ? { ...prev, dismissed: true } : null));
     try {
       await dismissUpdate();
     } catch {
       // Already hidden locally for this launch
     }
-  }, []);
+  }, [status?.phase, status?.can_restart, triggerHotReload]);
 
   if (!isUpdateModalVisible(status) || !status) {
     return null;
@@ -147,6 +239,7 @@ export const UpdateToast: React.FC = () => {
             variant="primary"
             className="update-toast-btn"
             onClick={handleDismiss}
+            isLoading={isApplying}
           >
             {t('doneBtn')}
           </Button>

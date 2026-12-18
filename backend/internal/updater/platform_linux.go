@@ -55,3 +55,15 @@ func syncFileData(f *os.File) error {
 	}
 	return nil
 }
+
+// SupportsHotRestart reports whether the backend can exec into an updated binary in-place.
+func SupportsHotRestart() bool {
+	return true
+}
+
+// ExecSelf replaces the current backend process image in-place with binPath,
+// preserving PID and CLI flags (including -port) so the desktop window stays attached.
+func ExecSelf(binPath string) error {
+	args := append([]string{binPath}, os.Args[1:]...)
+	return syscall.Exec(binPath, args, os.Environ())
+}

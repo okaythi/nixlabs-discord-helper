@@ -42,6 +42,7 @@ type Status struct {
 	DownloadPercent int    `json:"download_percent"`
 	Subtitle        string `json:"subtitle"`
 	Dismissed       bool   `json:"dismissed"`
+	CanRestart      bool   `json:"can_restart,omitempty"`
 	StorageType     string `json:"storage_type,omitempty"`
 	Error           string `json:"error,omitempty"`
 }
@@ -58,18 +59,25 @@ type githubRelease struct {
 	Assets  []githubAsset `json:"assets"`
 }
 
+const defaultCheckInterval = 2 * time.Minute
+
 type Manager struct {
-	mu          sync.RWMutex
-	status      Status
-	checked     bool
-	assetURL    string
-	assetName   string
-	assetSize   int64
-	releaseURL  string
-	targetPath  string
-	dataDir     string
-	client      *http.Client
-	subscribers map[chan Status]struct{}
+	mu               sync.RWMutex
+	status           Status
+	checked          bool
+	lastCheckedAt    time.Time
+	checkInterval    time.Duration
+	etag             string
+	dismissedVersion string
+	installedPath    string
+	assetURL         string
+	assetName        string
+	assetSize        int64
+	releaseURL       string
+	targetPath       string
+	dataDir          string
+	client           *http.Client
+	subscribers      map[chan Status]struct{}
 }
 
 func NewManager() *Manager {
@@ -95,11 +103,12 @@ func NewManagerWithConfig(currentVersion, releaseURL, targetPath, dataDir string
 			CurrentVersion: strings.TrimPrefix(strings.TrimPrefix(currentVersion, "v"), "V"),
 			Phase:          PhaseIdle,
 		},
-		releaseURL:  releaseURL,
-		targetPath:  targetPath,
-		dataDir:     dataDir,
-		client:      client,
-		subscribers: make(map[chan Status]struct{}),
+		checkInterval: defaultCheckInterval,
+		releaseURL:    releaseURL,
+		targetPath:    targetPath,
+		dataDir:       dataDir,
+		client:        client,
+		subscribers:   make(map[chan Status]struct{}),
 	}
 }
 
@@ -107,6 +116,37 @@ func (m *Manager) CurrentStatus() Status {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.status
+}
+
+func (m *Manager) InstalledPath() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.installedPath
+}
+
+// StartBackgroundChecks periodically polls upstream releases (using ETag conditional
+// requests) so open app windows receive update notifications automatically.
+func (m *Manager) StartBackgroundChecks(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = defaultCheckInterval
+	}
+	m.mu.Lock()
+	m.checkInterval = interval
+	m.mu.Unlock()
+
+	go func() {
+		_, _ = m.CheckForUpdate(ctx, false)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = m.CheckForUpdate(ctx, true)
+			}
+		}
+	}()
 }
 
 func (m *Manager) Subscribe() chan Status {
@@ -200,7 +240,11 @@ func (m *Manager) CheckForUpdate(ctx context.Context, force ...bool) (Status, er
 	forceRefresh := len(force) > 0 && force[0]
 
 	m.mu.RLock()
-	if m.checked && !forceRefresh {
+	interval := m.checkInterval
+	if interval <= 0 {
+		interval = defaultCheckInterval
+	}
+	if m.checked && !forceRefresh && time.Since(m.lastCheckedAt) < interval {
 		st := m.status
 		m.mu.RUnlock()
 		return st, nil
@@ -212,6 +256,7 @@ func (m *Manager) CheckForUpdate(ctx context.Context, force ...bool) (Status, er
 	}
 	currentVer := m.status.CurrentVersion
 	releaseURL := m.releaseURL
+	etag := m.etag
 	m.mu.RUnlock()
 
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -223,12 +268,24 @@ func (m *Manager) CheckForUpdate(ctx context.Context, force ...bool) (Status, er
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "nixlabs-discord-helper/"+currentVer)
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
 
 	resp, err := m.client.Do(req)
 	if err != nil {
 		return m.CurrentStatus(), err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified {
+		m.mu.Lock()
+		m.checked = true
+		m.lastCheckedAt = time.Now()
+		st := m.status
+		m.mu.Unlock()
+		return st, nil
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		return m.CurrentStatus(), fmt.Errorf("upstream release check failed: HTTP %d", resp.StatusCode)
@@ -239,18 +296,26 @@ func (m *Manager) CheckForUpdate(ctx context.Context, force ...bool) (Status, er
 		return m.CurrentStatus(), fmt.Errorf("invalid release metadata: %w", err)
 	}
 
+	newETag := strings.TrimSpace(resp.Header.Get("ETag"))
 	latestVer := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v"), "V")
 	assetURL, assetName, assetSize := selectReleaseAsset(rel.Assets)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.checked = true
+	m.lastCheckedAt = time.Now()
+	if newETag != "" {
+		m.etag = newETag
+	}
 
 	if m.status.Phase == PhaseDownloading || m.status.Phase == PhaseInstalling || m.status.Phase == PhaseCompleted {
 		return m.status, nil
 	}
 
 	if latestVer != "" && CompareVersions(latestVer, m.status.CurrentVersion) > 0 && assetURL != "" {
+		if m.status.Dismissed && m.dismissedVersion != "" && CompareVersions(latestVer, m.dismissedVersion) > 0 {
+			m.status.Dismissed = false
+		}
 		m.assetURL = assetURL
 		m.assetName = assetName
 		m.assetSize = assetSize
@@ -288,6 +353,9 @@ func (m *Manager) Dismiss() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.status.Dismissed = true
+	if m.status.LatestVersion != "" {
+		m.dismissedVersion = m.status.LatestVersion
+	}
 	m.broadcastLocked()
 	return m.status
 }
@@ -402,16 +470,19 @@ func (m *Manager) runUpdate(assetURL string, expectedSize int64, storageType str
 	m.broadcastLocked()
 	m.mu.Unlock()
 
-	if err := m.installBinary(binData, launcherData, storageType); err != nil {
+	installedPath, err := m.installBinary(binData, launcherData, storageType)
+	if err != nil {
 		m.setError(err)
 		return
 	}
 
 	m.mu.Lock()
+	m.installedPath = installedPath
 	m.status.Phase = PhaseCompleted
 	m.status.DownloadPercent = 100
 	m.status.Percent = 100
 	m.status.Subtitle = "Installing..."
+	m.status.CanRestart = SupportsHotRestart() && installedPath != ""
 	if m.status.LatestVersion != "" {
 		m.status.CurrentVersion = m.status.LatestVersion
 	}
@@ -621,12 +692,12 @@ func decompressViaPipe(cmdName string, args []string, input []byte) (io.Reader, 
 	return bytes.NewReader(out), func() {}, nil
 }
 
-func (m *Manager) installBinary(binData, launcherData []byte, storageType string) error {
+func (m *Manager) installBinary(binData, launcherData []byte, storageType string) (string, error) {
 	targetPath := m.targetPath
 	if targetPath == "" {
 		execPath, err := os.Executable()
 		if err != nil {
-			return fmt.Errorf("cannot locate current executable: %w", err)
+			return "", fmt.Errorf("cannot locate current executable: %w", err)
 		}
 		if resolved, err := filepath.EvalSymlinks(execPath); err == nil {
 			execPath = resolved
@@ -646,22 +717,22 @@ func (m *Manager) installBinary(binData, launcherData []byte, storageType string
 			fallbackStaging := filepath.Join(dataDir, fmt.Sprintf(".nixlabs-discord-helper-bin.tmp.%d", os.Getpid()))
 			ff, ferr := os.OpenFile(fallbackStaging, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
 			if ferr != nil {
-				return fmt.Errorf("failed to stage fallback binary: %w", ferr)
+				return "", fmt.Errorf("failed to stage fallback binary: %w", ferr)
 			}
 			if werr := m.writeBinaryOptimized(ff, fallbackStaging, fallbackTarget, binData, fallbackStorage); werr != nil {
-				return werr
+				return "", werr
 			}
 			ver := m.CurrentStatus().LatestVersion
 			if ver != "" {
 				_ = os.WriteFile(filepath.Join(dataDir, "version"), []byte(ver), 0644)
 			}
-			return nil
+			return fallbackTarget, nil
 		}
-		return fmt.Errorf("failed to stage updated binary: %w", err)
+		return "", fmt.Errorf("failed to stage updated binary: %w", err)
 	}
 
 	if err := m.writeBinaryOptimized(f, stagingPath, targetPath, binData, storageType); err != nil {
-		return err
+		return "", err
 	}
 
 	if len(launcherData) > 0 && m.targetPath == "" {
@@ -686,7 +757,7 @@ func (m *Manager) installBinary(binData, launcherData []byte, storageType string
 		_ = os.Remove(filepath.Join(dataDir, "nixlabs-discord-helper-bin"))
 		_ = os.Remove(filepath.Join(dataDir, "version"))
 	}
-	return nil
+	return targetPath, nil
 }
 
 func isPermissionError(err error) bool {

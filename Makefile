@@ -1,5 +1,5 @@
 APP_NAME := nixlabs-discord-helper
-VERSION := 1.0.16
+VERSION := 1.0.17
 ARCH := amd64
 DEB_NAME := $(APP_NAME)_$(VERSION)_$(ARCH).deb
 

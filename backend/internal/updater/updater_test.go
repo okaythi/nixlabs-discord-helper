@@ -233,4 +233,74 @@ func TestStartUpdateDownloadsAndInstallsDebAtomically(t *testing.T) {
 	if info.Mode().Perm()&0111 == 0 {
 		t.Fatalf("replaced binary is not executable: mode %v", info.Mode().Perm())
 	}
+	if mgr.InstalledPath() != targetBin {
+		t.Fatalf("expected InstalledPath=%q, got %q", targetBin, mgr.InstalledPath())
+	}
+}
+
+func TestBackgroundCheckDetectsNewReleaseWithETagAndUnDismissesNewerVersion(t *testing.T) {
+	var stage int
+	var gotIfNoneMatch string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotIfNoneMatch = r.Header.Get("If-None-Match")
+		switch stage {
+		case 0:
+			w.Header().Set("ETag", `"etag-v16"`)
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v1.0.16",
+				Assets: []githubAsset{
+					{Name: "nixlabs-discord-helper_1.0.16_amd64.deb", BrowserDownloadURL: "http://" + r.Host + "/v16.deb", Size: 100},
+				},
+			})
+		case 1:
+			if gotIfNoneMatch == `"etag-v16"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			t.Errorf("expected If-None-Match header to be sent, got %q", gotIfNoneMatch)
+		default:
+			w.Header().Set("ETag", `"etag-v17"`)
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v1.0.17",
+				Assets: []githubAsset{
+					{Name: "nixlabs-discord-helper_1.0.17_amd64.deb", BrowserDownloadURL: "http://" + r.Host + "/v17.deb", Size: 100},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	mgr := NewManagerWithConfig("1.0.16", srv.URL, "", t.TempDir(), srv.Client())
+	ch := mgr.Subscribe()
+	defer mgr.Unsubscribe(ch)
+	<-ch // drain initial idle snapshot
+
+	// Initial check: already on 1.0.16 -> idle
+	st, err := mgr.CheckForUpdate(context.Background(), true)
+	if err != nil || st.Available {
+		t.Fatalf("expected idle on 1.0.16, got %+v err=%v", st, err)
+	}
+	<-ch // drain broadcast
+
+	// Conditional 304 check -> stays idle, sends If-None-Match
+	stage = 1
+	st, err = mgr.CheckForUpdate(context.Background(), true)
+	if err != nil || st.Available || gotIfNoneMatch != `"etag-v16"` {
+		t.Fatalf("expected 304 no-op with ETag, got %+v etag=%q err=%v", st, gotIfNoneMatch, err)
+	}
+
+	// New release v1.0.17 published while app stays open -> broadcasts PhaseAvailable
+	stage = 2
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.StartBackgroundChecks(ctx, 20*time.Millisecond)
+
+	select {
+	case ev := <-ch:
+		if !ev.Available || ev.LatestVersion != "1.0.17" || ev.Phase != PhaseAvailable {
+			t.Fatalf("expected live v1.0.17 update event, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background update broadcast")
+	}
 }

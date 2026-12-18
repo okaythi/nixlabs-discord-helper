@@ -1,14 +1,18 @@
 package main
 
 import (
+	"context"
 	"embed"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"nixlabs-discord-helper/internal/auth"
 	"nixlabs-discord-helper/internal/config"
@@ -41,7 +45,22 @@ func main() {
 	questEngine := quests.NewEngine(discordClient)
 	updateMgr := updater.NewManager()
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	updateMgr.StartBackgroundChecks(bgCtx, 2*time.Minute)
+
 	srv := server.NewServer(*port, authMgr, questEngine, distFS, updateMgr)
+
+	restartCh := make(chan string, 1)
+	srv.SetApplyUpdateHandler(func(binPath string) {
+		bgCancel()
+		questEngine.CancelRunning()
+		select {
+		case restartCh <- binPath:
+		default:
+		}
+		_ = srv.Close()
+	})
 
 	// Graceful shutdown
 	sigChan := make(chan os.Signal, 1)
@@ -49,12 +68,22 @@ func main() {
 	go func() {
 		<-sigChan
 		log.Println("Shutting down nixlabs | Discord Helper server...")
+		bgCancel()
 		questEngine.CancelRunning()
 		_ = srv.Close()
 		os.Exit(0)
 	}()
 
-	if err := srv.Start(); err != nil {
+	err = srv.Start()
+	select {
+	case nextBin := <-restartCh:
+		if execErr := updater.ExecSelf(nextBin); execErr != nil {
+			log.Fatalf("Failed to exec updated binary %s: %v", nextBin, execErr)
+		}
+		return
+	default:
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("Server exited with error: %v", err)
 	}
 }

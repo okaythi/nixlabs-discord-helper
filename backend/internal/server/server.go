@@ -21,10 +21,15 @@ type Server struct {
 	authMgr              *auth.Manager
 	questEngine          *quests.Engine
 	updateMgr            *updater.Manager
+	onApplyUpdate        func(string)
 	questStartMu         sync.Mutex
 	questStartGeneration uint64
 	distFS               fs.FS
 	httpServer           *http.Server
+}
+
+func (s *Server) SetApplyUpdateHandler(fn func(string)) {
+	s.onApplyUpdate = fn
 }
 
 func NewServer(port int, authMgr *auth.Manager, questEngine *quests.Engine, distFS fs.FS, updateMgr ...*updater.Manager) *Server {
@@ -73,6 +78,7 @@ func (s *Server) Routes() http.Handler {
 	// ── App Self-Update Endpoints ──
 	mux.HandleFunc("/api/update/status", s.handleUpdateStatus)
 	mux.HandleFunc("/api/update/start", s.handleUpdateStart)
+	mux.HandleFunc("/api/update/apply", s.handleUpdateApply)
 	mux.HandleFunc("/api/update/dismiss", s.handleUpdateDismiss)
 	mux.HandleFunc("/api/update/events", s.handleUpdateEvents)
 
