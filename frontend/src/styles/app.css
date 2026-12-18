@@ -61,6 +61,37 @@
   margin-bottom: 12px;
 }
 
+.auth-error-banner-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.auth-error-banner-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.auth-error-banner-dismiss {
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  padding: 0 2px;
+  border-radius: 4px;
+  opacity: 0.75;
+  transition: opacity 0.15s ease;
+}
+
+.auth-error-banner-dismiss:hover {
+  opacity: 1;
+}
+
 .awaiting-browser-box {
   display: flex;
   flex-direction: column;

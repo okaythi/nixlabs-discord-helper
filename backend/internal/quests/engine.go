@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -400,7 +401,7 @@ func (e *Engine) normalizeRawQuests(rawList []map[string]interface{}) []QuestNor
 		tc := getMap(cfg, "taskConfig", "task_config", "taskConfigV2", "task_config_v2")
 		tasks := getMap(tc, "tasks")
 
-		taskType, targetSeconds := selectedTask(tasks)
+		taskType, targetSeconds := selectedTaskForConfig(cfg, tasks)
 
 		us := getMap(q, "user_status", "userStatus")
 		enrolledAt := getString(us, "enrolled_at", "enrolledAt")
@@ -724,9 +725,8 @@ func (e *Engine) runSingleQuest(ctx context.Context, quest map[string]interface{
 	tc := getMap(cfg, "taskConfig", "task_config", "taskConfigV2", "task_config_v2")
 	tasks := getMap(tc, "tasks")
 
-	taskType, secondsNeeded := selectedTask(tasks)
-
-	if taskType == "" || secondsNeeded <= 0 || !isCompletable(quest, time.Now()) {
+	candidates := candidateTasks(cfg, tasks)
+	if len(candidates) == 0 || !isCompletable(quest, time.Now()) {
 		return fmt.Errorf("quest %s is not eligible for completion", qid)
 	}
 
@@ -739,8 +739,8 @@ func (e *Engine) runSingleQuest(ctx context.Context, quest map[string]interface{
 		e.broadcast(ProgressEvent{
 			QuestID:       qid,
 			QuestName:     name,
-			TaskType:      taskType,
-			SecondsNeeded: secondsNeeded,
+			TaskType:      candidates[0].taskType,
+			SecondsNeeded: candidates[0].target,
 			Running:       true,
 			StatusText:    fmt.Sprintf("Enrolling in quest: %s...", name),
 		})
@@ -754,50 +754,148 @@ func (e *Engine) runSingleQuest(ctx context.Context, quest map[string]interface{
 		}
 	}
 
-	var secondsDone float64
-	if progress, ok := us["progress"].(map[string]interface{}); ok {
-		if taskProg, ok := progress[taskType].(map[string]interface{}); ok {
-			if val, ok := taskProg["value"].(float64); ok {
-				secondsDone = val
+	var completedTask taskCandidate
+	for idx, cand := range candidates {
+		var secondsDone float64
+		if progress, ok := us["progress"].(map[string]interface{}); ok {
+			if taskProg, ok := progress[cand.taskType].(map[string]interface{}); ok {
+				if val, ok := taskProg["value"].(float64); ok {
+					secondsDone = val
+				}
 			}
+		}
+
+		var err error
+		switch cand.taskType {
+		case "WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE":
+			err = e.runner.CompleteVideo(ctx, qid, name, cand.taskType, cand.target, secondsDone, enrolledAt)
+		case "PLAY_ON_DESKTOP":
+			err = e.runner.CompleteDesktopPlay(ctx, qid, name, cand.taskType, cand.appID, cand.target, secondsDone)
+		case "STREAM_ON_DESKTOP":
+			err = e.runner.CompleteHeartbeat(ctx, qid, name, cand.taskType, cand.target, secondsDone)
+		case "PLAY_ACTIVITY":
+			err = e.runner.CompleteActivity(ctx, qid, name, cand.taskType, cand.target, secondsDone)
+		}
+		if err == nil {
+			completedTask = cand
+			break
+		}
+		if ctx.Err() != nil || idx == len(candidates)-1 || !isUnsupportedQuestEventError(err) {
+			return err
 		}
 	}
 
-	var err error
-	switch taskType {
-	case "WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE":
-		err = e.runner.CompleteVideo(ctx, qid, name, taskType, secondsNeeded, secondsDone, enrolledAt)
-	case "PLAY_ON_DESKTOP", "STREAM_ON_DESKTOP":
-		err = e.runner.CompleteHeartbeat(ctx, qid, name, taskType, secondsNeeded, secondsDone)
-	case "PLAY_ACTIVITY":
-		err = e.runner.CompleteActivity(ctx, qid, name, taskType, secondsNeeded, secondsDone)
-	}
-	if err != nil {
-		return err
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	e.MarkQuestCompleted(qid)
-	e.broadcast(ProgressEvent{QuestID: qid, QuestName: name, TaskType: taskType, SecondsDone: float64(secondsNeeded), SecondsNeeded: secondsNeeded, Percent: 100, Running: batch, Completed: true, StatusText: fmt.Sprintf("Completed quest: %s!", name)})
+	e.broadcast(ProgressEvent{QuestID: qid, QuestName: name, TaskType: completedTask.taskType, SecondsDone: float64(completedTask.target), SecondsNeeded: completedTask.target, Percent: 100, Running: batch, Completed: true, StatusText: fmt.Sprintf("Completed quest: %s!", name)})
 	return nil
 }
 
-func selectedTask(tasks map[string]interface{}) (string, int) {
-	for _, name := range SupportedTasks {
-		if task, ok := tasks[name].(map[string]interface{}); ok {
-			if target, ok := task["target"].(float64); ok && target > 0 {
-				return name, int(target)
+type taskCandidate struct {
+	taskType string
+	target   int
+	appID    string
+}
+
+func isUnsupportedQuestEventError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "260005") || strings.Contains(msg, "Quest does not support this event")
+}
+
+func firstApplicationID(raw interface{}) string {
+	list, ok := raw.([]interface{})
+	if !ok {
+		return ""
+	}
+	for _, item := range list {
+		if m, ok := item.(map[string]interface{}); ok {
+			if id := getString(m, "id"); id != "" {
+				return id
 			}
 		}
 	}
-	return "", 0
+	return ""
+}
+
+func extractApplicationID(cfg, tasks map[string]interface{}, taskType string) string {
+	if task := getMap(tasks, taskType); task != nil {
+		if id := firstApplicationID(task["applications"]); id != "" {
+			return id
+		}
+		if id := getString(getMap(task, "application"), "id"); id != "" {
+			return id
+		}
+		if id := getString(task, "application_id", "applicationId"); id != "" {
+			return id
+		}
+	}
+	if id := getString(getMap(cfg, "application"), "id"); id != "" {
+		return id
+	}
+	if id := firstApplicationID(cfg["applications"]); id != "" {
+		return id
+	}
+	if id := getString(cfg, "application_id", "applicationId"); id != "" {
+		return id
+	}
+	for _, name := range SupportedTasks {
+		if task := getMap(tasks, name); task != nil {
+			if id := firstApplicationID(task["applications"]); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func candidateTasks(cfg, tasks map[string]interface{}) []taskCandidate {
+	var out []taskCandidate
+	for _, name := range SupportedTasks {
+		task, ok := tasks[name].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		target, ok := task["target"].(float64)
+		if !ok || target <= 0 {
+			continue
+		}
+		var appID string
+		if name == "PLAY_ON_DESKTOP" {
+			appID = extractApplicationID(cfg, tasks, name)
+			if appID == "" {
+				continue
+			}
+		}
+		out = append(out, taskCandidate{
+			taskType: name,
+			target:   int(target),
+			appID:    appID,
+		})
+	}
+	return out
+}
+
+func selectedTaskForConfig(cfg, tasks map[string]interface{}) (string, int) {
+	candidates := candidateTasks(cfg, tasks)
+	if len(candidates) == 0 {
+		return "", 0
+	}
+	return candidates[0].taskType, candidates[0].target
+}
+
+func selectedTask(tasks map[string]interface{}) (string, int) {
+	return selectedTaskForConfig(nil, tasks)
 }
 
 func isCompletable(quest map[string]interface{}, now time.Time) bool {
 	cfg := getMap(quest, "config")
 	tc := getMap(cfg, "taskConfig", "task_config", "taskConfigV2", "task_config_v2")
-	name, target := selectedTask(getMap(tc, "tasks"))
+	name, target := selectedTaskForConfig(cfg, getMap(tc, "tasks"))
 	if name == "" || target <= 0 {
 		return false
 	}

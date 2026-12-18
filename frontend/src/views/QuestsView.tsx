@@ -25,6 +25,9 @@ import { DiscordLoginModal } from '../components/auth/DiscordLoginModal';
 
 const DISCORD_EPOCH = 1420070400000n;
 export const QUESTS_PAGE_SIZE = 12;
+export const EPHEMERAL_ERROR_MS = 6000;
+
+let lastHandledProgressErrorKey: string | null = null;
 
 function getQuestRecency(q: Quest): number {
   if (q.starts_at) {
@@ -81,6 +84,18 @@ export const QuestsView: React.FC = () => {
   const [checkedAt, setCheckedAt] = useState(0);
   const startGeneration = useRef(0);
   const cancellationRequested = useRef(false);
+  const errorQuestIdRef = useRef<string | null>(null);
+
+  const isTokenError = error === t('discordTokenMissing') || error === t('discordTokenInvalid');
+
+  useEffect(() => {
+    if (!error || isTokenError) return;
+    const timer = window.setTimeout(() => {
+      errorQuestIdRef.current = null;
+      setError((current) => (current === error ? null : current));
+    }, EPHEMERAL_ERROR_MS);
+    return () => window.clearTimeout(timer);
+  }, [error, isTokenError]);
 
   useEffect(() => {
     let active = true;
@@ -140,6 +155,8 @@ export const QuestsView: React.FC = () => {
   const handleRefresh = async () => {
     setVisibleCount(QUESTS_PAGE_SIZE);
     setIsRefreshing(true);
+    lastHandledProgressErrorKey = null;
+    errorQuestIdRef.current = null;
     setError(null);
     try {
       const profile = await getDiscordUser(true);
@@ -165,7 +182,25 @@ export const QuestsView: React.FC = () => {
     if (!event.running && !event.status_text && !event.error) return;
     setActiveProgress(event);
     setIsTrackingProgress(event.running);
-    if (event.error) setError(event.error);
+    if (event.error) {
+      const key = `${event.quest_id || ''}:${event.error}`;
+      if (lastHandledProgressErrorKey !== key) {
+        lastHandledProgressErrorKey = key;
+        errorQuestIdRef.current = event.quest_id || null;
+        setError(event.error);
+      }
+    } else if (event.running || event.completed) {
+      lastHandledProgressErrorKey = null;
+      if (!errorQuestIdRef.current || !event.quest_id || errorQuestIdRef.current === event.quest_id) {
+        errorQuestIdRef.current = null;
+        setError((current) => {
+          if (!current || current === t('discordTokenMissing') || current === t('discordTokenInvalid')) {
+            return current;
+          }
+          return null;
+        });
+      }
+    }
     if (event.quest_id && !event.estimated) {
       setQuests((current) => {
         const updated = current.map((quest) => quest.id === event.quest_id
@@ -184,7 +219,7 @@ export const QuestsView: React.FC = () => {
       setIsStartingAll(false);
       setIsStopping(false);
     }
-  }, [storageKey]);
+  }, [storageKey, t]);
 
   useEffect(() => subscribeQuestProgress(applyProgressEvent), [applyProgressEvent]);
 
@@ -217,6 +252,8 @@ export const QuestsView: React.FC = () => {
   const handleStartSingleQuest = async (questId: string) => {
     const generation = ++startGeneration.current;
     cancellationRequested.current = false;
+    lastHandledProgressErrorKey = null;
+    errorQuestIdRef.current = null;
     const quest = quests.find((item) => item.id === questId);
     setIsStartingQuestId(questId);
     setActiveProgress({
@@ -242,6 +279,8 @@ export const QuestsView: React.FC = () => {
   const handleStartAllQuests = async () => {
     const generation = ++startGeneration.current;
     cancellationRequested.current = false;
+    lastHandledProgressErrorKey = null;
+    errorQuestIdRef.current = null;
     setIsStartingAll(true);
     setActiveProgress({
       quest_id: '', quest_name: '', task_type: '', seconds_done: 0, seconds_needed: 0,
@@ -265,11 +304,14 @@ export const QuestsView: React.FC = () => {
   const handleStopQuest = async () => {
     ++startGeneration.current;
     cancellationRequested.current = true;
+    lastHandledProgressErrorKey = null;
+    errorQuestIdRef.current = null;
     setIsStopping(true);
     setIsTrackingProgress(false);
     setIsStartingQuestId(null);
     setIsStartingAll(false);
     setActiveProgress(null);
+    if (!isTokenError) setError(null);
     try {
       await cancelQuest();
     } catch (err: any) {
@@ -313,7 +355,7 @@ export const QuestsView: React.FC = () => {
             <Button
               variant="primary"
               onClick={handleStartAllQuests}
-              disabled={isAnyRunning || isStartingAll || isLoading || isRefreshing || !!error}
+              disabled={isAnyRunning || isStartingAll || isLoading || isRefreshing || isTokenError}
             >
               <IconSparkles size={16} />
               <span>{isStartingAll ? t('running') : t('completeAll')}</span>
@@ -324,8 +366,23 @@ export const QuestsView: React.FC = () => {
 
       {error && (
         <div className="auth-error-banner" role="alert" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <div>{error}</div>
-          {(error === t('discordTokenMissing') || error === t('discordTokenInvalid')) && (
+          <div className="auth-error-banner-row">
+            <div className="auth-error-banner-text">{error}</div>
+            {!isTokenError && (
+              <button
+                type="button"
+                className="auth-error-banner-dismiss"
+                onClick={() => {
+                  errorQuestIdRef.current = null;
+                  setError(null);
+                }}
+                aria-label={t('close')}
+              >
+                ×
+              </button>
+            )}
+          </div>
+          {isTokenError && (
             <Button
               variant="primary"
               onClick={() => setIsLoginModalOpen(true)}
@@ -417,7 +474,7 @@ export const QuestsView: React.FC = () => {
                         <Button
                           variant={canComplete ? 'primary' : 'secondary'}
                           onClick={() => handleStartSingleQuest(quest.id)}
-                          disabled={!canComplete || isAnyRunning || isRefreshing || !!error || isStartingQuestId === quest.id}
+                          disabled={!canComplete || isAnyRunning || isRefreshing || isTokenError || isStartingQuestId === quest.id}
                           className="quest-action-btn"
                         >
                           <IconPlay size={14} />

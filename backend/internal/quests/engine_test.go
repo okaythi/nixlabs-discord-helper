@@ -333,3 +333,90 @@ func TestQuestsSortedMostRecentToOldest(t *testing.T) {
 		t.Fatalf("expected most recent to oldest order by snowflake ID, got: %s, %s", sfNormalized[0].ID, sfNormalized[1].ID)
 	}
 }
+
+func TestPlayOnDesktopSendsApplicationIDInsteadOfStreamKey(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	var payloads []map[string]interface{}
+	setHandler(t, func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/api/v9/quests/q-desktop/heartbeat" {
+			bodyBytes, _ := io.ReadAll(req.Body)
+			var payload map[string]interface{}
+			_ = json.Unmarshal(bodyBytes, &payload)
+			payloads = append(payloads, payload)
+			if _, hasStreamKey := payload["stream_key"]; hasStreamKey {
+				return mockResponse(400, `{"message": "Quest does not support this event", "code": 260005}`), nil
+			}
+			if payload["application_id"] != "9876543210" {
+				t.Fatalf("expected application_id 9876543210, got %+v", payload)
+			}
+			if term, _ := payload["terminal"].(bool); term {
+				return mockResponse(204, ""), nil
+			}
+			return mockResponse(200, `{"progress":{"PLAY_ON_DESKTOP":{"value":900}},"completed_at":"2026-12-18T00:00:00Z"}`), nil
+		}
+		return mockResponse(404, ""), nil
+	})
+
+	e := NewEngine(client())
+	q := questJSON(t, `{
+		"id": "q-desktop",
+		"config": {
+			"task_config_v2": {
+				"tasks": {
+					"PLAY_ON_DESKTOP": {
+						"target": 900,
+						"applications": [{"id": "9876543210"}]
+					}
+				}
+			}
+		},
+		"user_status": {"enrolled_at": "2026-12-18T00:00:00Z"}
+	}`)
+
+	if err := e.runSingleQuest(context.Background(), q, false); err != nil {
+		t.Fatalf("expected PLAY_ON_DESKTOP quest to succeed, got: %v", err)
+	}
+	if len(payloads) != 2 || payloads[0]["terminal"] != false || payloads[1]["terminal"] != true {
+		t.Fatalf("expected non-terminal then terminal application_id heartbeat, got: %+v", payloads)
+	}
+}
+
+func TestUnsupportedEvent260005FallsBackToAlternateTask(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	setHandler(t, func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/api/v9/quests/q-multi/heartbeat" {
+			bodyBytes, _ := io.ReadAll(req.Body)
+			var payload map[string]interface{}
+			_ = json.Unmarshal(bodyBytes, &payload)
+			if _, hasApp := payload["application_id"]; hasApp {
+				return mockResponse(400, `{"message": "Quest does not support this event", "code": 260005}`), nil
+			}
+			if _, hasStream := payload["stream_key"]; hasStream {
+				if term, _ := payload["terminal"].(bool); term {
+					return mockResponse(204, ""), nil
+				}
+				return mockResponse(200, `{"progress":{"STREAM_ON_DESKTOP":{"value":600}},"completed_at":"2026-12-18T00:00:00Z"}`), nil
+			}
+		}
+		return mockResponse(404, ""), nil
+	})
+
+	e := NewEngine(client())
+	q := questJSON(t, `{
+		"id": "q-multi",
+		"config": {
+			"application": {"id": "111222333"},
+			"task_config_v2": {
+				"tasks": {
+					"PLAY_ON_DESKTOP": {"target": 600},
+					"STREAM_ON_DESKTOP": {"target": 600}
+				}
+			}
+		},
+		"user_status": {"enrolled_at": "2026-12-18T00:00:00Z"}
+	}`)
+
+	if err := e.runSingleQuest(context.Background(), q, false); err != nil {
+		t.Fatalf("expected fallback to STREAM_ON_DESKTOP on 260005, got: %v", err)
+	}
+}

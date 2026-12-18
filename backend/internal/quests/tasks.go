@@ -142,23 +142,30 @@ func (tr *TaskRunner) CompleteVideo(ctx context.Context, qid, name, taskType str
 	}
 }
 
+func (tr *TaskRunner) CompleteDesktopPlay(ctx context.Context, qid, name, taskType, appID string, secondsNeeded int, secondsDone float64) error {
+	if appID == "" {
+		return fmt.Errorf("quest %s is missing application_id for %s", qid, taskType)
+	}
+	return tr.completeHeartbeat(ctx, qid, name, taskType, secondsNeeded, secondsDone, "application_id", appID)
+}
+
 func (tr *TaskRunner) CompleteHeartbeat(ctx context.Context, qid, name, taskType string, secondsNeeded int, secondsDone float64) error {
 	streamKey := fmt.Sprintf("call:0:%d", rand.Intn(29000)+1000)
-	return tr.completeHeartbeat(ctx, qid, name, taskType, secondsNeeded, secondsDone, streamKey)
+	return tr.completeHeartbeat(ctx, qid, name, taskType, secondsNeeded, secondsDone, "stream_key", streamKey)
 }
 
 func (tr *TaskRunner) CompleteActivity(ctx context.Context, qid, name, taskType string, secondsNeeded int, secondsDone float64) error {
-	return tr.completeHeartbeat(ctx, qid, name, taskType, secondsNeeded, secondsDone, "call:0:1")
+	return tr.completeHeartbeat(ctx, qid, name, taskType, secondsNeeded, secondsDone, "stream_key", "call:0:1")
 }
 
-func (tr *TaskRunner) completeHeartbeat(ctx context.Context, qid, name, taskType string, secondsNeeded int, secondsDone float64, streamKey string) error {
+func (tr *TaskRunner) completeHeartbeat(ctx context.Context, qid, name, taskType string, secondsNeeded int, secondsDone float64, payloadKey, payloadValue string) error {
 	path := fmt.Sprintf("/quests/%s/heartbeat", qid)
 	stalled := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		body, err := tr.post(ctx, path, map[string]interface{}{"stream_key": streamKey, "terminal": false})
+		body, err := tr.post(ctx, path, map[string]interface{}{payloadKey: payloadValue, "terminal": false})
 		if err != nil {
 			return err
 		}
@@ -169,11 +176,13 @@ func (tr *TaskRunner) completeHeartbeat(ctx context.Context, qid, name, taskType
 					secondsDone = value
 				}
 			}
+		} else if sp, ok := body["stream_progress_seconds"].(float64); ok {
+			secondsDone = sp
 		}
 		tr.progress(qid, name, taskType, secondsDone, secondsNeeded, fmt.Sprintf("Playing %s (%.0fs / %ds)", name, secondsDone, secondsNeeded), false)
 		if completed(body) || secondsDone >= float64(secondsNeeded) {
 			// The server has confirmed progress. Ending the heartbeat is best effort.
-			_, _ = tr.post(ctx, path, map[string]interface{}{"stream_key": streamKey, "terminal": true})
+			_, _ = tr.post(ctx, path, map[string]interface{}{payloadKey: payloadValue, "terminal": true})
 			return ctx.Err()
 		}
 		if secondsDone <= previous {

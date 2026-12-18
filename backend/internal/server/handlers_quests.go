@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"nixlabs-discord-helper/internal/quests"
 )
@@ -131,6 +132,10 @@ func (s *Server) handleQuestCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQuestProgress(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		s.handleQuestEvents(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodGet {
