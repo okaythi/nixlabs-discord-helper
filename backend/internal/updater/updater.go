@@ -194,39 +194,7 @@ func parseVersionParts(v string) []int {
 	return parts
 }
 
-// DetectStorageType inspects Linux sysfs rotational flag for the block device
-// backing dir, returning "hdd" for rotational media or "ssd" otherwise.
-func DetectStorageType(dir string) string {
-	info, err := os.Stat(dir)
-	if err != nil {
-		return "ssd"
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return "ssd"
-	}
-	dev := uint64(stat.Dev)
-	major := ((dev >> 8) & 0xfff) | ((dev >> 32) & ^uint64(0xfff))
-	minor := (dev & 0xff) | ((dev >> 12) & 0xffffff00)
-
-	candidates := []string{
-		fmt.Sprintf("/sys/dev/block/%d:%d/queue/rotational", major, minor),
-		fmt.Sprintf("/sys/dev/block/%d:%d/../queue/rotational", major, minor),
-	}
-	for _, p := range candidates {
-		data, err := os.ReadFile(p)
-		if err == nil {
-			val := strings.TrimSpace(string(data))
-			if val == "1" {
-				return "hdd"
-			}
-			if val == "0" {
-				return "ssd"
-			}
-		}
-	}
-	return "ssd"
-}
+// DetectStorageType is implemented per-platform in platform_*.go.
 
 func (m *Manager) CheckForUpdate(ctx context.Context, force ...bool) (Status, error) {
 	forceRefresh := len(force) > 0 && force[0]
@@ -701,7 +669,7 @@ func (m *Manager) installBinary(binData, launcherData []byte, storageType string
 		launcherStaging := filepath.Join(targetDir, fmt.Sprintf(".launcher.js.tmp.%d", os.Getpid()))
 		if lf, lerr := os.OpenFile(launcherStaging, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755); lerr == nil {
 			if _, werr := lf.Write(launcherData); werr == nil {
-				_ = syscall.Fdatasync(int(lf.Fd()))
+				_ = syncFileData(lf)
 				_ = lf.Chmod(0755)
 				_ = lf.Close()
 				_ = os.Rename(launcherStaging, launcherTarget)
@@ -731,12 +699,9 @@ func (m *Manager) writeBinaryOptimized(f *os.File, stagingPath, targetPath strin
 		_ = os.Remove(stagingPath)
 	}
 
-	fd := int(f.Fd())
 	totalLen := len(data)
 	// Pre-allocate a single contiguous disk extent before writing to eliminate fragmentation.
-	if totalLen > 0 {
-		_ = syscall.Fallocate(fd, 0, 0, int64(totalLen))
-	}
+	preallocateFile(f, int64(totalLen))
 
 	// Tune write block size by device geometry:
 	// - HDD: large 2 MB contiguous sequential blocks minimize actuator seeks.
@@ -770,13 +735,10 @@ func (m *Manager) writeBinaryOptimized(f *os.File, stagingPath, targetPath strin
 		m.mu.Unlock()
 	}
 
-	// Flush data blocks without redundant metadata updates.
-	if err := syscall.Fdatasync(fd); err != nil {
-		// Fallback to full Sync if Fdatasync is unsupported.
-		if serr := f.Sync(); serr != nil {
-			cleanup()
-			return fmt.Errorf("failed syncing staged binary: %w", serr)
-		}
+	// Flush data blocks without redundant metadata updates where supported.
+	if err := syncFileData(f); err != nil {
+		cleanup()
+		return fmt.Errorf("failed syncing staged binary: %w", err)
 	}
 
 	if err := f.Chmod(0755); err != nil {

@@ -70,7 +70,7 @@ windows: frontend
 	@echo "==> Building Windows backend binary..."
 	rm -rf backend/cmd/nixlabs-discord-helper/dist
 	cp -r frontend/dist backend/cmd/nixlabs-discord-helper/dist
-	cd backend && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H=windowsgui" -o ../nixlabs-discord-helper-bin.exe ./cmd/nixlabs-discord-helper
+	cd backend && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H=windowsgui -X nixlabs-discord-helper/internal/config.Version=$(VERSION)" -o ../nixlabs-discord-helper-bin.exe ./cmd/nixlabs-discord-helper
 	@echo "==> Generating multi-resolution Windows 11 .ico and compiling resources..."
 	python3 windows/generate_ico.py
 	x86_64-w64-mingw32-windres windows/resource.rc -O coff -o windows/resource.o
